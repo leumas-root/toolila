@@ -226,13 +226,11 @@ const GridWidgetController = ({
 
 export default function Board() {
   const [gridOptions] = useState<GridStackOptions>({
-    column: 12,
     cellHeight : 100,
     mode: 'float',
     columnOpts: {
-      columnWidth : 25,
-      columnMax: 12,
-      breakpointForWindow: false,
+      columnWidth : 100,
+      breakpointForWindow: true,
     }
   });
   const ToastRef = useRef<((callbackProps: CallbackProps) => void) | null>(null);
