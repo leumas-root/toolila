@@ -1,26 +1,28 @@
 
 'use client';
 
-import { createContext, type FormEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { createContext, Dispatch, type FormEvent, ReactElement, type ReactNode, SetStateAction, useCallback, useContext, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import type { Root } from 'react-dom/client';
 import type { GridStack as GridStackInstance } from 'gridstack';
 import { GridItemHTMLElement, GridStack, useGridStack, type GridStackOptions } from "gridstack/dist/react";
 import styles from "./page.module.scss";
 import { clsx } from "clsx";
 import 'gridstack/dist/gridstack.min.css';
-import { Button, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle, DialogTrigger, Field, Input, Skeleton, SkeletonItem, Tooltip } from '@fluentui/react-components';
+import { Button, createTableColumn, DataGrid, DataGridBody, DataGridCell, DataGridHeader, DataGridHeaderCell, DataGridRow, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle, DialogTrigger, Field, Input, Popover, PopoverSurface, PopoverTrigger, PositioningImperativeRef, Skeleton, SkeletonItem, TableCellLayout, TableColumnDefinition, Tooltip } from '@fluentui/react-components';
 import Link from 'next/link';
 import { PlusIcon } from '@phosphor-icons/react/dist/icons/Plus';
 import type { Tool } from '@/lib/store/tool/store';
-import { Controller, useForm } from 'react-hook-form';
-import { addTool, getTools, setTools } from '@/lib/tool.actions';
+import { Control, Controller, useForm, useWatch } from 'react-hook-form';
+import { addTool, getTools, searchTool, SearchToolResult, setTools, type ToolListItem } from '@/lib/tool.actions';
 import type { Tables } from '../../utils/supabase/database.types';
 import ImageWrapper from './components/ImageWrapper';
 import { type CallbackProps, ToastUi } from './components/Toast';
 import { useDialogue } from './components/DialogueUi';
-import { MagnifyingGlassIcon, TrashIcon } from '@phosphor-icons/react';
+import { CaretLeftIcon, MagnifyingGlassIcon, TrashIcon } from '@phosphor-icons/react';
 import { clientDb, ClientDbProps } from '@/lib/clientdb.module';
 import { ToolViewportProvider, useToolViewport } from '@/lib/store/tool/ToolViewportContext';
+import { useToolStore } from '@/lib/store/tool/provider';
+import Logo from './components/Logo';
 
 type ToolFormValues = {
   name: string;
@@ -33,7 +35,7 @@ const ItemContent = ({id, name }: {id?:string; name?: string;}) => {
   const [localToolResult, setLocalToolResult] = useState<{
     id: string;
     detailError: string;
-    tool: Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'> | null;
+    tool: ToolListItem | null;
   } | null>(null);
   const detailError = id ? errorsById[id] : undefined;
   const localToolResultForCurrentTool =
@@ -43,6 +45,7 @@ const ItemContent = ({id, name }: {id?:string; name?: string;}) => {
       ? localToolResult
       : null;
   const storedInLocalDb = localToolResultForCurrentTool?.tool ?? null;
+  const searcheIndexing = useToolStore((state)=>state.toolOffsetsById.get(id||'')?.indexed)
 
   useEffect(() => {
     let isActive = true;
@@ -54,12 +57,12 @@ const ItemContent = ({id, name }: {id?:string; name?: string;}) => {
 
     async function loadLocalTool() {
       let localStore: ClientDbProps<
-        Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>
+        ToolListItem
       > | null = null;
 
       try {
         localStore = await clientDb<
-          Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>
+          ToolListItem
         >('Nootin').init('personals', 'id', ['name_tool', 'id']);
         if (!isActive) return;
         const result = await localStore.get([toolId]);
@@ -105,7 +108,7 @@ const ItemContent = ({id, name }: {id?:string; name?: string;}) => {
     <Tooltip content={name || 'Outils'} relationship="label" >
       <Link
         href={linkTool}
-        className='grid-stack-item-container'
+        className={clsx('grid-stack-item-container', searcheIndexing && 'itemIndexed')}
         target={isExternalLink ? '_blank' : undefined}
         rel={isExternalLink ? 'noopener noreferrer' : undefined}
       >
@@ -147,12 +150,16 @@ const GridWidgetController = ({
   const { addWidget, grid } = useGridStack();
   const gridRef = useRef<GridStackInstance | null>(null);
   const addedToolIds = useRef(new Set<string>());
+  const toolElements = useRef(new Map<string, HTMLElement>());
+  const setToolOffsets = useToolStore((store) => store.setToolOffsets);
   const {registerToolElement}=useToolViewport()
 
   useEffect(() => {
+    const elements = toolElements.current;
     gridRef.current = grid;
 
     return () => {
+      elements.clear();
       if (gridRef.current === grid) {
         gridRef.current = null;
       }
@@ -171,12 +178,13 @@ const GridWidgetController = ({
         x: tool.position.x,
         y: tool.position.y,
         w: 1,
-        h: 2,
+        h: 1,
         component: 'ItemContent',
         props: {
           id: id,
           name: tool.name_tool,
         },
+        
         noResize: true,
       });
 
@@ -186,11 +194,24 @@ const GridWidgetController = ({
       }
 
       addedToolIds.current.add(id);
+      toolElements.current.set(id, item);
       registerToolElement(id, item);
     }
 
+    requestAnimationFrame(() => {
+      const gridElement = gridRef.current?.el;
+      if (!gridElement) return; 
+
+      const gridTop = gridElement.getBoundingClientRect().top;
+      const offsets = new Map<string, {offset : number, indexed : boolean}>();
+      for (const [id, element] of toolElements.current) {
+        offsets.set(id, {offset : element.getBoundingClientRect().top - gridTop, indexed : false});
+      }
+      setToolOffsets(offsets);
+    });
+
     return allToolsLoaded;
-  }, [addWidget, registerToolElement]);
+  }, [addWidget, registerToolElement, setToolOffsets]);
 
   useEffect(() => {
     if (autoLoad && tools) loadTools(tools);
@@ -206,10 +227,10 @@ const GridWidgetController = ({
 export default function Board() {
   const [gridOptions] = useState<GridStackOptions>({
     column: 12,
-    cellHeight: 50,
+    cellHeight : 100,
     mode: 'float',
     columnOpts: {
-      columnWidth: 100,
+      columnWidth : 25,
       columnMax: 12,
       breakpointForWindow: false,
     }
@@ -217,7 +238,8 @@ export default function Board() {
   const ToastRef = useRef<((callbackProps: CallbackProps) => void) | null>(null);
   const [draggedToolId, setDraggedToolId] = useState<string | null>(null);
   const { openDialogue, dialogue } = useDialogue();  
-  const [toolsList, setToolsList] = useState<Record<string, Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>> | null>(null);
+  const setToolOffset = useToolStore((store) => store.setToolOffset);
+  const [toolsList, setToolsList] = useState<Record<string, ToolListItem> | null>(null);
   const [loads, setLoads] = useState<{local : boolean, remote:boolean}|null>(null)
   const listKeys = useRef(new Set<string>())
 
@@ -227,6 +249,11 @@ export default function Board() {
     const x = el.gridstackNode?.x
     const y = el.gridstackNode?.y
     setDraggedToolId(id||null)
+    if (id && el.parentElement) {
+      const itemTop = el.getBoundingClientRect().top;
+      const gridTop = el.parentElement.getBoundingClientRect().top;
+      setToolOffset(String(id), itemTop - gridTop);
+    }
     const position = {
       x : !Number(x) ? 0 : Number(x),
       y : !Number(y) ? 0 : Number(y),
@@ -301,12 +328,12 @@ export default function Board() {
       console.error(`Échec de la sauvegarde locale de la position de l’outil ${id}.`, error);
       openDialogue(
         'La mise à jour a échoué',
-        `ID : ${id}. Erreur serveur : ${serverError} Erreur locale : ${localError}`,
+        `${localError}`,
       );
     } finally {
       remoteToolsStore?.close();
     }
-  }, [openDialogue, toolsList])
+  }, [openDialogue, setToolOffset, toolsList])
 
   const gridTools = useMemo<Tool[]>(() => {
     if (toolsList === null) return [];
@@ -374,7 +401,7 @@ export default function Board() {
 
     async function fetchLocalTools() {
       try{
-        const localToolsStore = await clientDb<Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>>('Nootin').init('personals', 'id', ['name_tool', 'id']);
+        const localToolsStore = await clientDb<ToolListItem>('Nootin').init('personals', 'id', ['name_tool', 'id']);
         const remoteToolsStore = await clientDb<Pick<Tables<'tool'>, 'id' | 'name_tool' | 'position'>>('Nootin').init('remote', 'id', ['name_tool', 'id']);
         const {data: localTools} = await localToolsStore.get()
         const {data: remoteTools} = await remoteToolsStore.get()
@@ -431,11 +458,18 @@ export default function Board() {
         </GridStack>
       </ToolViewportProvider>
       <DeleteToolManager draggedToolId={draggedToolId} />
+      <div className={clsx('overlay', !loads || !loads?.remote ? null : styles['hide'])}>
+        <div className="content">
+          <Logo animation className={clsx(styles['logo-animation'])} />
+        </div>
+      </div>
       <ToastUi toasterId="my-toaster" notifyCallback={ToastRef} />
       {dialogue}
     </div>
   );
 }
+
+type ActionsVariants = 'search' | null
 
 export function ActionsButtons() {
   const { loadTools } = useGridWidgetController();
@@ -448,9 +482,10 @@ export function ActionsButtons() {
   const { control, handleSubmit, reset, formState: { errors } } = useForm<ToolFormValues>({
     defaultValues: { name: 'Nike', linkTo: 'https://www.nike.com/', icon: 'https://pngimg.com/uploads/nike/nike_PNG18.png' },
   });
-  const toolStoreRef = useRef<ClientDbProps<Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>> | null>(null)
+  const toolStoreRef = useRef<ClientDbProps<ToolListItem> | null>(null)
+  const [variants, setVariant] = useState<ActionsVariants>(null)
 
-  function getVisibleCenterPosition(): Tool['position'] | null {
+  const  getVisibleCenterPosition = useCallback(() : Tool['position'] | null => {
     if (!grid) return null;
 
     const gridRect = grid.el.getBoundingClientRect();
@@ -468,7 +503,7 @@ export function ActionsButtons() {
       x: 6,
       y: Math.max(0, cell.y - 1),
     };
-  }
+  }, [grid])
 
   useEffect(() => {
     let isActive = true;
@@ -476,7 +511,7 @@ export function ActionsButtons() {
 
     async function initializeLocalStore() {
       try {
-        const toolStore = await clientDb<Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>>('Nootin').init('personals', 'id', ['name_tool', 'id']);
+        const toolStore = await clientDb<ToolListItem>('Nootin').init('personals', 'id', ['name_tool', 'id']);
         if (!isActive) {
           toolStore.close();
           return;
@@ -499,7 +534,7 @@ export function ActionsButtons() {
     };
   }, []);
 
-  async function handleAddTool(values: ToolFormValues) {
+  const handleAddTool = useCallback(async (values: ToolFormValues) => {
     setSubmitError(null);
     const position = getVisibleCenterPosition();
     if (!position) {
@@ -518,7 +553,6 @@ export function ActionsButtons() {
       addToolResult = await addTool({
         name_tool: values.name,
         link_tool: values.linkTo,
-        icon_tool: values.icon || null,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -564,7 +598,7 @@ export function ActionsButtons() {
           status: createdTool.status,
           icon_tool: createdTool.icon_tool,
           position,
-          link_tool: createdTool.link_tool,
+          link_tool: createdTool.link_tool
         }]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -612,15 +646,17 @@ export function ActionsButtons() {
     reset();
     setDialogOpen(false);
     
-  }
+  }, [getVisibleCenterPosition, toolStoreRef, loadTools])
 
-  function submitToolForm(event: FormEvent<HTMLFormElement>) {
+  const submitToolForm = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isPending) return;
     startTransition(async () => {
       await handleSubmit(handleAddTool)(event);
     });
-  }
+  }, [handleSubmit,handleAddTool])
+
+   if (variants === 'search') return <ActionsSearchVariant applyVariant={setVariant} />
 
   return (
     <div className={clsx(styles['btn-actions-wrapper'], 'py-2 lg-py-3 px-2')}>
@@ -635,41 +671,35 @@ export function ActionsButtons() {
       <DialogSurface>
         <DialogBody>
           <DialogTitle>Ajouter un outil</DialogTitle>
-          <DialogContent>
-            {submitError && <div role="alert">{submitError}</div>}
-            <form id="add-tool-form" className={clsx(styles['form_add_tool'])} onSubmit={submitToolForm}>
-              <Controller
-                name="name"
-                control={control}
-                rules={{ required: 'Le nom est requis.' }}
-                render={({ field }) => (
-                  <Field label="Nom" required validationMessage={errors.name?.message}>
-                    <Input {...field} size='large' value={field.value} placeholder="Nom de l’outil" />
-                  </Field>
-                )}
-              />
-              <Controller
-                name="linkTo"
-                control={control}
-                rules={{ required: 'Le lien est requis.' }}
-                render={({ field }) => (
-                  <Field label="Lien" required validationMessage={errors.linkTo?.message}>
-                    <Input {...field} size='large' value={field.value} type="url" placeholder="https://www.nike.com/" />
-                  </Field>
-                )}
-              />
-              <Controller
-                name="icon"
-                control={control}
-                render={({ field }) => (
-                  <Field label="Icône" hint="Chemin d’image, par exemple https://www.nike.com/logo.png">
-                    <Input {...field} size='large' value={field.value} placeholder="https://www.nike.com/logo.png" />
-                  </Field>
-                )}
-              />
-            </form>
+          <DialogContent className={clsx(styles['add-dialog'])}>
+            <Preview control={control} />
+            <div className={clsx(styles['form-wrapper'])}>
+              {submitError && <div role="alert">{submitError}</div>}
+              <form id="add-tool-form" className={clsx(styles['form_add_tool'])} onSubmit={submitToolForm}>
+                <Controller
+                  name="name"
+                  control={control}
+                  rules={{ required: 'Le nom est requis.' }}
+                  render={({ field }) => (
+                    <Field label="Nom" required validationMessage={errors.name?.message}>
+                      <Input {...field} size='large' value={field.value} placeholder="Nom de l’outil" />
+                    </Field>
+                  )}
+                />
+                <Controller
+                  name="linkTo"
+                  control={control}
+                  rules={{ required: 'Le lien est requis.' }}
+                  render={({ field }) => (
+                    <Field label="Lien" required validationMessage={errors.linkTo?.message}>
+                      <Input {...field} size='large' value={field.value} type="url" placeholder="https://www.nike.com/" />
+                    </Field>
+                  )}
+                />
+              </form>
+            </div>
           </DialogContent>
-          <DialogActions fluid>
+          <DialogActions className={styles['form-actions']} fluid>
             <Button appearance="primary" size="large" className={clsx(styles['form_add_tool_actions'])} type="submit" form="add-tool-form" disabled={isPending}>
               {isPending ? 'Ajout…' : 'Ajouter'}
             </Button>
@@ -686,11 +716,323 @@ export function ActionsButtons() {
           appearance="outline" name="addbloc"
           icon={<MagnifyingGlassIcon weight="fill" />} 
           className={clsx(styles['btn-actions'])}
+          onClick={()=>setVariant('search')}
         />
     </div>
     <ToastUi toasterId="my-toaster" notifyCallback={ToastRef} />
     </div>
     
+  );
+}
+
+type ToolItem = Pick<ToolListItem, 'id' | 'name_tool'> & {icon : ReactElement} ;
+
+function ActionsSearchVariant({applyVariant}:{applyVariant:Dispatch<SetStateAction<ActionsVariants>>}) {
+  const { control, handleSubmit, watch, reset, formState: { errors } } = useForm<{ hint: string }>({
+    defaultValues: { hint: '' },
+  });
+  const hint = watch('hint', '')
+  const [isPending, startTransition] = useTransition()
+  const [list, setList] = useState<SearchToolResult[] | null>(null)
+  const [hasSearched, setHasSearched] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const { grid } = useGridStack()
+  const clientDbRef = useRef<ClientDbProps<ToolListItem> | null>(null)
+  const toolsById = useToolStore((state)=>state.toolOffsetsById)
+  const setIndexingIds = useToolStore((state)=> state.setToolIndexing)
+
+  const datas = useMemo(() : ToolItem[] | [] =>{
+    if (!list) return []
+    
+    return list.map(item=>(
+      {
+        id : item.id,
+        name_tool : item.name_tool,
+        icon : (<ImageWrapper 
+          src={ `https://www.google.com/s2/favicons?domain=${encodeURIComponent(item.url_root_tool || '')}&sz=128` || '/logo.svg'}
+          alt=''
+          classNameWrapper={styles.icon}
+          isExternal
+        />)
+      }
+    ))
+  }, [list])
+
+  useEffect(()=>{
+    let isActive = true
+
+    async function init() {
+      try {
+        const database = await clientDb<ToolListItem>('Nootin')
+          .init('personals', 'id', ['name_tool', 'id'])
+
+        if (!isActive) {
+          database.close()
+          return
+        }
+
+        clientDbRef.current = database
+      } catch (error) {
+        console.error('Impossible d’initialiser la base de données locale des outils.', error)
+      }
+    }
+
+    void init()
+    return () => {
+      isActive = false
+      clientDbRef.current?.close()
+      clientDbRef.current = null
+    }
+  },[])
+
+  /*
+   * Ancienne version conservée à ta demande :
+   * const matchTools = useCallback(async (values : {hint : string})=>{
+   *   const s = values.hint.trim()
+   *   if (!s) return
+   *   setHasSearched(true)
+   *   setSearchError(null)
+   *   setList(null)
+   *   let Searcherror : string|null = null
+   *   const clientDB = CLIENT_DB.current
+   *   try {
+   *     const {data, error} = await searchTool(s)
+   *
+   *     try {
+   *       const responses = await Promise.allSettled([
+   *         searchTool(s),
+   *         clientDB?.find(s)
+   *       ]);
+   *       const isError = responses.map(response => {
+   *         if (response.status !== "fulfilled") return false
+   *         const verify = response.value?.error != null
+   *         if (Searcherror == null && verify) return console.error(response.value?.error || 'Recherche à échoué');
+   *         const data = response.value?.data
+   *         if (data) {
+   *           setList(data)
+   *         }
+   *         return response.value?.error != null
+   *       })
+   *     } catch (error) {
+   *     }
+   *
+   *     if (error) {
+   *       setSearchError(error)
+   *       return
+   *     }
+   *
+   *     if (!data || data.length==0) return
+   *     setList(data)
+   *     const idsIndexed = data.map(value=>value.id)
+   *     setIndexingIds(idsIndexed, true)
+   *   } catch (error) {
+   *   }
+   * },[])
+   */
+  const matchTools = useCallback(async (values : {hint : string})=>{
+    const searchTerm = values.hint.trim()
+    if (!searchTerm) return
+
+    setHasSearched(true)
+    setSearchError(null)
+    setList(null)
+
+    const localSearch = clientDbRef.current
+      ? clientDbRef.current.find(searchTerm)
+      : Promise.resolve({
+          data: null,
+          error: 'La base de données locale n’est pas encore disponible.',
+        })
+    const [remoteResult, localResult] = await Promise.allSettled([
+      searchTool(searchTerm),
+      localSearch,
+    ])
+
+    const remoteData =
+      remoteResult.status === 'fulfilled' && !remoteResult.value.error
+        ? remoteResult.value.data
+        : null  
+    const localData =
+      localResult.status === 'fulfilled' && !localResult.value.error
+        ? localResult.value.data
+        : null
+
+    const hasRemoteData = remoteData !== null
+    const hasLocalData = localData !== null
+
+    if (!hasRemoteData && !hasLocalData) {
+      const remoteError = remoteResult.status === 'rejected'
+        ? remoteResult.reason instanceof Error
+          ? remoteResult.reason.message
+          : String(remoteResult.reason)
+        : remoteResult.value.error ?? 'Aucun résultat exploitable reçu du serveur.'
+      const localError = localResult.status === 'rejected'
+        ? localResult.reason instanceof Error
+          ? localResult.reason.message
+          : String(localResult.reason)
+        : localResult.value.error ?? 'Aucun résultat exploitable reçu de la base locale.'
+
+      setSearchError(`La recherche a échoué : ${remoteError}. ${localError}.`)
+      return
+    }
+
+    const resultsById = new Map(
+      (remoteData ?? []).map((tool) => [tool.id, tool]),
+    )
+    for (const {id, name_tool, link_tool} of localData ?? []) {
+      if (!resultsById.has(id)) {
+        resultsById.set(id, {id, name_tool, url_root_tool: link_tool})
+      }
+    }
+
+    const results = [...resultsById.values()]
+    setList(results)
+    setIndexingIds(results.map(({id}) => id), true)
+  },[setIndexingIds])
+
+  const scrollEffect = useCallback((id : string)=>{
+    const gridElement = grid?.el;
+    if (!gridElement) return;
+
+    const gridTop = gridElement.getBoundingClientRect().top;
+    const itemTop =toolsById.get(id)?.offset || 0;
+
+    if (itemTop === undefined) return;
+
+    const targetTop =
+      window.scrollY +
+      gridTop +
+      itemTop -
+      window.innerHeight / 2;
+
+    window.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: 'smooth',
+    });
+  }, [grid, toolsById])
+
+  const handleFormSubmit = useCallback((event : FormEvent<HTMLFormElement>)=>{
+    event.preventDefault()
+    if (isPending) return;
+    startTransition(async ()=>{
+      await handleSubmit(matchTools)(event)
+    })
+  },[handleSubmit, isPending, matchTools])
+  return (<>
+    <div className={clsx(styles['btn-actions-wrapper'], 'py-2 lg-py-3 px-2')}>
+      <div className={styles['btn-back-from-search']} onClick={()=> {setIndexingIds([], false); return applyVariant(null)}}><CaretLeftIcon size={32} weight="bold" /></div>
+      <form action="" onSubmit={handleFormSubmit} className={styles.s_form}>
+        <Controller 
+          name='hint'
+          control={control}
+          render={({field})=>(
+            <Field>
+              <Input {...field} size='large' appearance={'underline'} value={field.value} />
+            </Field>
+          )}
+        />
+        <Button appearance={"transparent"} type='submit' icon={<MagnifyingGlassIcon size={32} />} />
+      </form>
+      {hasSearched && (
+      <div className={clsx(styles["results-view"])} aria-live="polite">
+          {isPending ? (
+            <div className={clsx('pt-4 pb-4 py-4 px-4', styles['message'])}>
+              <svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+                <path d="M0 0h24v24H0z" fill="none" />
+                <g>
+                  <circle cx="3" cy="12" r="2" fill="currentColor" />
+                  <circle cx="21" cy="12" r="2" fill="currentColor" />
+                  <circle cx="12" cy="21" r="2" fill="currentColor" />
+                  <circle cx="12" cy="3" r="2" fill="currentColor" />
+                  <circle cx="5.64" cy="5.64" r="2" fill="currentColor" />
+                  <circle cx="18.36" cy="18.36" r="2" fill="currentColor" />
+                  <circle cx="5.64" cy="18.36" r="2" fill="currentColor" />
+                  <circle cx="18.36" cy="5.64" r="2" fill="currentColor" />
+                  <animateTransform attributeName="transform" dur="1.5s" repeatCount="indefinite" type="rotate" values="0 12 12;360 12 12" />
+                </g>
+              </svg>
+              <span>Recherche en cours…</span>
+            </div>
+          ) : searchError ? (
+            <div role="alert">{searchError}</div>
+          ) : datas.length > 0 ? (
+              <DataGrid
+                items={datas}
+                columns={columns}
+                sortable
+                getRowId={(item) => item.id}
+                style={{ minWidth: "550px" }}
+              >
+                <DataGridBody<ToolItem>>
+                  {({ item, rowId }) => (
+                    <DataGridRow<ToolItem>
+                      key={rowId}
+                    >
+                      {({ renderCell }) => (
+                        <DataGridCell style={{cursor : 'pointer'}} onClick={()=>scrollEffect(item.id)}>{renderCell(item)}</DataGridCell>
+                      )}
+                    </DataGridRow>
+                  )}
+                </DataGridBody>
+              </DataGrid>
+          ) : (
+            <div className={clsx('pt-4 pb-4 py-4 px-4', styles['message'])}> <span>Aucun outil trouvé</span> </div>
+          )}
+      </div>
+      )}
+    </div>
+    
+  </>)
+} 
+
+
+
+const columns: TableColumnDefinition<ToolItem>[] = [
+  createTableColumn<ToolItem>({
+    columnId: "file",
+    renderCell: (item) => {
+      return (
+        <> 
+          <TableCellLayout media={item.icon || ''}>
+            {item.name_tool}
+          </TableCellLayout>
+        </>
+      );
+    },
+  }),
+];
+
+function Preview({ control }: { control: Control<ToolFormValues> }) {
+  const url = useWatch({
+    control,
+    name: 'linkTo',
+    defaultValue: '',
+  });
+  const hostnameMatch =
+    typeof url === 'string'
+      ? url.trim().match(
+          /^https?:\/\/(?:[^@/?#\s]+@)?(\[[^\]]+\]|[^:/?#\s]+)(?::\d+)?(?:[/?#]|$)/i,
+        )
+      : null;
+  const domain = hostnameMatch?.[1] ?? '';
+
+  const logo = domain
+    ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=128`
+    : '/logo.svg';
+
+  if (!hostnameMatch) return (<>
+    {domain}
+    <Skeleton animation={"wave"} >
+      <SkeletonItem shape='square' size={48} />
+    </Skeleton>
+  </>
+  )
+
+  return (
+    <div className={clsx(styles['preview-wrapper'])}>
+      <ImageWrapper src={logo} alt="" isExternal={Boolean(domain)} />
+      <div className="name" />
+    </div>
   );
 }
 

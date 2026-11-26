@@ -12,6 +12,7 @@ export default function Logo(
     if (animation) return <object
             data="/logo-animation.svg"
             type="image/svg+xml"
+            className={className}
             ></object>
 
     const type = clsx(withType && '+type')
@@ -22,6 +23,7 @@ export default function Logo(
             data={`/logo${type}${color}.svg`}
             type="image/svg+xml"
             height={'50'}
+            className={className}
             ></object>
     </>)
 }

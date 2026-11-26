@@ -45,6 +45,7 @@ export type Database = {
           link_tool: string | null
           name_tool: string
           position: Json | null
+          s_vector: string
           status: string
           url_root_tool: string | null
         }
@@ -55,6 +56,7 @@ export type Database = {
           link_tool?: string | null
           name_tool: string
           position?: Json | null
+          s_vector?: never
           status?: string
           url_root_tool?: string | null
         }
@@ -65,6 +67,7 @@ export type Database = {
           link_tool?: string | null
           name_tool?: string
           position?: Json | null
+          s_vector?: never
           status?: string
           url_root_tool?: string | null
         }
@@ -99,7 +102,22 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      attach_existing_tool_owner: {
+        Args: {
+          p_domain: string
+        }
+        Returns: {
+          dateCreated: string
+          icon_tool: string | null
+          id: string
+          link_tool: string | null
+          name_tool: string
+          position: Json | null
+          s_vector: string
+          status: string
+          url_root_tool: string | null
+        }[]
+      }
     }
     Enums: {
       [_ in never]: never

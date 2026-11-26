@@ -6,7 +6,7 @@ import { requireAdmin } from './admin';
 import { createClient } from '../../utils/supabase/server';
 
 type AddToolResult = {
-	data: Omit<Tables<'tool'>, 'dateCreated' | 'position' | 'url_root_tool'> | null;
+	data: Omit<Tables<'tool'>, 'dateCreated' | 'position' | 'url_root_tool' | 's_vector'> | null;
 	error: string | null;
 };
 
@@ -54,24 +54,22 @@ export async function addTool(tool: TablesInsert<'tool'>): Promise<AddToolResult
 			};
 		}
 
-		const { data: existingTool, error: existingToolError } = await supabase
-			.from('tool')
-			.select('id')
-			.eq('url_root_tool', rootUrl)
-			.limit(1)
-			.maybeSingle();
+		const { data: existingTools, error: ownerLookupError } = await supabase
+			.rpc('attach_existing_tool_owner', { p_domain: rootUrl });
 
-		if (existingToolError) {
+		if (ownerLookupError) {
 			return {
 				data: null,
-				error: `Impossible de vérifier si ce domaine est déjà utilisé : ${existingToolError.message}`,
+				error: `Impossible de vérifier le domaine ou d’associer l’outil existant : ${ownerLookupError.message}`,
 			};
 		}
 
+		const existingTool = existingTools?.[0];
 		if (existingTool) {
+			const { id, name_tool, status, icon_tool, link_tool } = existingTool;
 			return {
-				data: null,
-				error: `Un outil utilisant déjà le domaine « ${rootUrl} » existe.`,
+				data: { id, name_tool, status, icon_tool, link_tool },
+				error: null,
 			};
 		}
 
@@ -84,7 +82,7 @@ export async function addTool(tool: TablesInsert<'tool'>): Promise<AddToolResult
 				icon_tool: tool.icon_tool?.trim() || null,
 				url_root_tool: rootUrl,
 			})
-			.select()
+			.select('id, name_tool, status, icon_tool, link_tool')
 			.single();
 
 		if (error) {
@@ -112,9 +110,45 @@ export async function addTool(tool: TablesInsert<'tool'>): Promise<AddToolResult
 	}
 }
 
-export type ToolListItem = Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool'>;
+export type ToolListItem = Omit<Tables<'tool'>, 'dateCreated' | 'url_root_tool' | 's_vector'>;
 export type AdminToolListItem = Tables<'tool'>;
 export type ToolNameAndPosition = Pick<Tables<'tool'>, 'id' | 'name_tool' | 'position'>;
+export type SearchToolResult = (Pick<Tables<'tool'>, 'id' | 'name_tool' | 'url_root_tool'>)
+export async function searchTool(searchTerm: string): Promise<{
+	data: SearchToolResult[] | null;
+	error: string | null;
+}> {
+	if (typeof searchTerm !== 'string') {
+		return { data: null, error: 'Le terme de recherche est invalide.' };
+	}
+
+	const tokens = searchTerm.match(/[\p{L}\p{N}]+/gu) ?? [];
+	if (tokens.length === 0) {
+		return { data: [], error: null };
+	}
+
+	const query = tokens.map((token) => `${token}:*`).join(' & ');
+
+	try {
+		const supabase = createClient(await cookies());
+		const { data, error } = await supabase
+			.from('tool')
+			.select('id, name_tool, icon_tool, url_root_tool')
+			.eq('status', 'Enabled')
+			.filter('s_vector', 'fts(french)', query)
+			.limit(20);
+
+		if (error) {
+			return { data: null, error: error.message };
+		}
+
+		return { data, error: null };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : 'Erreur inattendue.';
+		console.error('Échec de la recherche des outils :', error);
+		return { data: null, error: message };
+	}
+}
 
 export async function getAdminTools(): Promise<{
 	data: AdminToolListItem[] | null;

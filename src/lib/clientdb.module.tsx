@@ -1,12 +1,32 @@
 'use client';
 
 import { openDB, unwrap, wrap } from 'idb';
+import { searchWithFtsWorker, wakeFtsWorker } from './fts.module';
 
-const NOOTIN_DB_VERSION = 2;
+const NOOTIN_DB_VERSION = 3;
 const NOOTIN_STORES = [
     { name: 'personals', key: 'id', indexes: ['name_tool', 'id'] },
     { name: 'remote', key: 'id', indexes: ['name_tool', 'id'] },
+    { name: 'search_sync_queue', key: 'id', indexes: ['nextAttemptAt'] },
 ] as const;
+
+type SearchSyncQueueEntry = {
+    id: string;
+    revision: string;
+    attempts: number;
+    nextAttemptAt: number;
+    lastError: string | null;
+};
+
+function createSearchQueueEntry(id: string): SearchSyncQueueEntry {
+    return {
+        id,
+        revision: crypto.randomUUID(),
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: null,
+    };
+}
 
 type InsertResult<T> = {
     error: string | null;
@@ -26,6 +46,7 @@ export type ClientDbProps<T extends object> = {
     init: (storeName: string, key: string, indexes: string[]) => Promise<ClientDbProps<T>>;
     close: () => void;
     insert: (data?: T[]) => Promise<InsertResult<T>>;
+    find: (data?: string) => Promise<InsertResult<T>>;
     get: (keys?: string[]) => Promise<ClientDbProps<T>>;
     all: () => Promise<IDBValidKey[] | null>;
     update: (key: IDBValidKey, changes: Partial<T>) => Promise<UpdateResult<T>>;
@@ -47,9 +68,12 @@ function ensureObjectStore(
             objectStore.createIndex(index, index, { unique: false });
         }
     }
+    return objectStore;
 }
 
 export function clientDb<T extends object = Record<string, unknown>>(name: string): ClientDbProps<T> {
+    
+    
     const clientDbStore: ClientDbProps<T> = {
         db: null,
         data: null,
@@ -58,10 +82,11 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
         async init(storeName, key, indexes) {
             const version = name === 'Nootin' ? NOOTIN_DB_VERSION : 1;
             const database = await openDB(name, version, {
-                upgrade(database, _oldVersion, _newVersion, upgradeTransaction) {
+                upgrade(database, oldVersion, _newVersion, upgradeTransaction) {
                     const db = unwrap(database);
                     const transaction = unwrap(upgradeTransaction);
                     if (name === 'Nootin') {
+                        const hadQueueStore = db.objectStoreNames.contains('search_sync_queue');
                         for (const store of NOOTIN_STORES) {
                             ensureObjectStore(
                                 db,
@@ -71,6 +96,26 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
                                 store.indexes,
                             );
                         }
+
+                        if (oldVersion < 3 && !hadQueueStore && db.objectStoreNames.contains('personals')) {
+                            const queueStore = transaction.objectStore('search_sync_queue');
+                            const cursorRequest = transaction.objectStore('personals').openCursor();
+                            cursorRequest.onsuccess = () => {
+                                const cursor = cursorRequest.result;
+                                if (!cursor) return;
+                                const record = cursor.value as { id?: unknown };
+                                if (typeof record.id === 'string') {
+                                    queueStore.put({
+                                        id: record.id,
+                                        revision: 'initial-index-v3',
+                                        attempts: 0,
+                                        nextAttemptAt: 0,
+                                        lastError: null,
+                                    } satisfies SearchSyncQueueEntry);
+                                }
+                                cursor.continue();
+                            };
+                        }
                     }
 
                     ensureObjectStore(db, transaction, storeName, key, indexes);
@@ -79,6 +124,7 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
 
             this.db = unwrap(database);
             this.store = storeName;
+            if (name === 'Nootin') wakeFtsWorker();
             return this;
         },
         close() {
@@ -94,12 +140,28 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
             if (!records) return { error: null, data: this.data };
 
             try {
-                const transaction = wrap(this.db).transaction(this.store, 'readwrite');
+                const stores = this.store === 'personals'
+                    ? [this.store, 'search_sync_queue']
+                    : this.store;
+                const transaction = wrap(this.db).transaction(stores, 'readwrite');
+                const objectStore = transaction.objectStore(this.store);
                 for (const record of records) {
-                    await transaction.store.add(record);
+                    await objectStore.add(record);
+                    if (this.store === 'personals') {
+                        const recordId = Object.fromEntries(Object.entries(record)).id;
+                        if (typeof recordId !== 'string') {
+                            
+                            throw new Error('Un outil personnel doit posséder un id texte pour être indexé.');
+                        }
+                        transaction.objectStore('search_sync_queue').put(
+                            createSearchQueueEntry(recordId),
+                        );
+                    }
                 }
                 await transaction.done;
+
                 this.data = records;
+                if (this.store === 'personals') wakeFtsWorker();
                 return { error: null, data: this.data };
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
@@ -155,8 +217,12 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
             }
 
             try {
-                const transaction = wrap(this.db).transaction(this.store, 'readwrite');
-                const record = await transaction.store.get(key) as T | undefined;
+                const stores = this.store === 'personals'
+                    ? [this.store, 'search_sync_queue']
+                    : this.store;
+                const transaction = wrap(this.db).transaction(stores, 'readwrite');
+                const objectStore = transaction.objectStore(this.store);
+                const record = await objectStore.get(key) as T | undefined;
                 if (!record) {
                     await transaction.done;
                     return { error: 'La mise à jour a échoué. Aucun enregistrement ne correspond à cette clé.',
@@ -164,16 +230,68 @@ export function clientDb<T extends object = Record<string, unknown>>(name: strin
                 }
 
                 const updatedRecord = Object.assign(record, changes);
-                await transaction.store.put(updatedRecord);
+                await objectStore.put(updatedRecord);
+                if (this.store === 'personals') {
+                    if (typeof key !== 'string') {
+                        throw new Error('La clé d’un outil personnel doit être une chaîne.');
+                    }
+                    transaction.objectStore('search_sync_queue').put(
+                        createSearchQueueEntry(key),
+                    );
+                }
                 await transaction.done;
                 this.data = null;
+                if (this.store === 'personals') wakeFtsWorker();
                 return { error: null, data: updatedRecord };
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
                 console.error(`La mise à jour de l'enregistrement a échoué. ${message}`, error);
                 return { error: `La mise à jour de l'enregistrement a échoué. ${message}`, data: null };
             }
-        }
+        },
+        async find(data) {
+            if (this.error) return { error: this.error, data: null };
+            if (!this.db || !this.store) {
+                return { error: 'La mise à jour locale est indisponible.', data: null };
+            }
+            const query = data?.trim();
+            if (!query) return { error: 'Veuillez saisir', data: null };
+            if (this.store !== 'personals') {
+                return {
+                    error: 'La recherche FlexSearch est disponible uniquement pour les outils personnels.',
+                    data: null,
+                };
+            }
+
+            try {
+                const matchingIds = await searchWithFtsWorker(query);
+
+                if (matchingIds.length === 0) {
+                    return { error: null, data: [] };
+                }
+
+                const transaction = wrap(this.db).transaction(this.store, 'readonly');
+                const records = await Promise.all(
+                    matchingIds.map((id) => transaction.store.get(id)),
+                );
+                await transaction.done;
+
+                return {
+                    error: null,
+                    data: records.filter((record) => record !== undefined) as T[],
+                };
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                const errorMessage = 'La recherche locale FlexSearch a échoué.';
+
+                console.error(`${errorMessage} ${message}`, error);
+
+                return {
+                    error: errorMessage,
+                    data: null,
+                };
+            }
+        },
     };
 
     return clientDbStore;
